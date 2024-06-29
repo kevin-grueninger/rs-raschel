@@ -20,6 +20,11 @@ tracing = { version = "0.1.40", features = ["log"] }
 uuid = { version = "1.8.0", features = ["v4", "serde"] }
 zip = "2.1.1"
 
+[dev-dependencies]
+rand = "0.8.5"
+rstest = "0.21.0"
+
+
 [lints.rust]
 dead_code = "allow"
 

@@ -8,19 +8,18 @@ use std::{
     sync::RwLock,
 };
 
-use chrono::{
-    format::{DelayedFormat, Item},
-    DateTime, Local, Utc,
-};
-use itertools::*;
+use chrono::{DateTime, Local, Utc};
+use itertools::Itertools;
 use path_absolutize::Absolutize;
-use rayon::prelude::*;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
-use tracing::error;
 use uuid::Uuid;
-use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
+use zip::{write::SimpleFileOptions, ZipWriter};
+
+use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSlice};
+
+use crate::{diff, error, file};
 
 /* CONSTANTS */
 
@@ -79,7 +78,7 @@ pub enum FileChangeType {
 }
 
 #[derive(Debug)]
-struct FileChange {
+pub struct FileChange {
     r#type: FileChangeType,
     file_obj: FileObj,
     change: Option<Vec<u8>>,
@@ -96,9 +95,22 @@ impl MetaInfo {
         }
     }
 
-    pub fn from_path(path: &Path) -> std::io::Result<Self> {
+    pub fn from_path(path: &Path) -> error::Result<Self> {
         let mut archive = zip::ZipArchive::new(File::open(path)?)?;
 
+        let mut meta_info = String::new();
+        archive
+            .by_name("meta.info")?
+            .read_to_string(&mut meta_info)?;
+
+        let from_str = serde_json::from_str(&meta_info)?;
+        Ok(from_str)
+    }
+
+    pub fn from_archive<R>(archive: &mut zip::ZipArchive<R>) -> error::Result<Self>
+    where
+        R: Read + Seek,
+    {
         let mut meta_info = String::new();
         {
             archive
@@ -109,11 +121,7 @@ impl MetaInfo {
         let from_str = serde_json::from_str(&meta_info)?;
         Ok(from_str)
     }
-
-    fn from_diff_path(
-        reference_backup: &Path,
-        diffs: &[(PathBuf, FileChangeType)],
-    ) -> std::io::Result<Self> {
+    fn from_diff_path(reference_backup: &Path, diffs: &[FileChange]) -> error::Result<Self> {
         let mut archive = zip::ZipArchive::new(File::open(reference_backup)?)?;
 
         let mut meta_info = String::new();
@@ -133,9 +141,9 @@ impl MetaInfo {
 
         let diffs = diffs
             .iter()
-            .map(|(p, c)| FileObj::from_path(p).map(|fo| (p.clone(), fo))) // !!! TODO FIXME return FileChane objects instead of FileChangeType
-            .filter_map(std::result::Result::ok)
+            .map(|change| (change.file_obj.filename.clone(), change.file_obj.clone()))
             .into_group_map();
+
         dirs.extend(diffs);
         Ok(Self {
             id,
@@ -147,14 +155,14 @@ impl MetaInfo {
 }
 
 impl FileObj {
-    pub fn from_path(path: &Path) -> std::io::Result<Self> {
+    pub fn from_path(path: &Path) -> error::Result<Self> {
         let timestamp = Utc::now();
         let hash = Some(get_file_hash(path)?);
         let last_modified = std::fs::metadata(path)
             .ok()
             .map(|lm| lm.last_write_time())
             .and_then(|lm| i64::try_from(lm).ok())
-            .map(|lm| DateTime::from_timestamp_nanos(lm));
+            .map(DateTime::from_timestamp_nanos);
         Ok(Self {
             filename: path.to_path_buf(),
             hash,
@@ -173,13 +181,12 @@ impl FileChange {
         }
     }
 
-    fn from_path(path: &Path, backup_data: &[u8]) -> std::io::Result<Self> {
-        let change = diff_match_patch::Diff:: ;
-        Self {
+    fn from_path_change(path: &Path, change: Vec<u8>) -> error::Result<Self> {
+        Ok(Self {
             r#type: FileChangeType::Changed,
-            file_obj: make_file_obj(path),
-            change: ,
-        }
+            file_obj: make_file_obj(path)?,
+            change: Some(change),
+        })
     }
 
     fn from_deleted(path: &Path) -> Self {
@@ -202,14 +209,6 @@ impl FileChange {
     }
 }
 /* #region Trait impls */
-
-impl TryFrom<&Path> for FileObj {
-    type Error = std::io::Error;
-
-    fn try_from(path: &Path) -> Result<Self, Self::Error> {
-        Self::from_path(path)
-    }
-}
 
 /* #endregion Trait impls */
 
@@ -242,7 +241,7 @@ fn get_file_hash(path: &Path) -> std::io::Result<[u8; 32]> {
 fn make_file_obj(path: &Path) -> std::io::Result<FileObj> {
     // let hash = sha2::Sha512_256::try_from("value");
     let timestamp = Utc::now();
-    let hash = get_file_hash(path)?;
+    let hash = Some(get_file_hash(path)?);
     let last_modified = std::fs::metadata(path)
         .ok()
         .map(|lm| lm.last_write_time())
@@ -258,12 +257,7 @@ fn make_file_obj(path: &Path) -> std::io::Result<FileObj> {
 
 fn make_out_path(out_path: &Path, meta_info: &MetaInfo, timestamp: &DateTime<Local>) -> PathBuf {
     let timestamp = make_file_time(timestamp);
-
-    PathBuf::from(format!(
-        "{dir}/{id}_{timestamp}.zip",
-        dir = out_path.display(),
-        id = meta_info.id
-    ))
+    out_path.join(format!("{id}_{timestamp}.zip", id = meta_info.id))
 }
 
 fn make_file_time(timestamp: &DateTime<Local>) -> String {
@@ -274,6 +268,7 @@ fn make_file_time(timestamp: &DateTime<Local>) -> String {
 fn write_zip_temp_dir(timestamp: DateTime<Local>, paths: &[Vec<PathBuf>]) -> (String, Vec<String>) {
     let temp_dir = format!("temp_{}", make_file_time(&timestamp));
     fs::create_dir_all(&temp_dir).unwrap();
+
     let pp = paths.iter().flatten().collect_vec();
     let mut temps = Vec::new();
 
@@ -283,7 +278,13 @@ fn write_zip_temp_dir(timestamp: DateTime<Local>, paths: &[Vec<PathBuf>]) -> (St
 
     let td = RwLock::new(temp_dir.clone());
 
-    pp.par_chunks(pp.len() / 48)
+    let max_chunk_size = 48;
+    let chunk_size = if pp.len() < max_chunk_size {
+        pp.len()
+    } else {
+        pp.len() / 48
+    };
+    pp.par_chunks(chunk_size)
         .map(move |root| {
             let mut buffer = Vec::new();
 
@@ -297,9 +298,10 @@ fn write_zip_temp_dir(timestamp: DateTime<Local>, paths: &[Vec<PathBuf>]) -> (St
             let len = root.len() as i32;
             for path in root {
                 // eprintln!("{}", path.display());
+                let archive_path = crate::file::to_archive_path(path);
                 archive
                     .start_file_from_path(
-                        path,
+                        archive_path,
                         SimpleFileOptions::default()
                             .compression_method(zip::CompressionMethod::Deflated)
                             .compression_level(Some(COMPRESSION_LEVEL)),
@@ -325,7 +327,9 @@ pub fn do_backup(
     target_dir: &Path,
     excluded_paths: Option<&[&Path]>,
 ) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(target_dir)?;
+    if !target_dir.exists() {
+        std::fs::create_dir_all(target_dir)?;
+    }
     let t0 = std::time::Instant::now();
 
     let paths_to_backup = paths_to_backup
@@ -362,11 +366,19 @@ pub fn do_backup(
     fs::remove_dir_all(temp_dir)?;
 
     let excluded_paths = excluded_paths.unwrap_or(&[]);
-    let root_fileobj_iter = exclude_files(&paths_to_backup, &paths, excluded_paths);
+    let root_fileobj_iter = file::exclude_files(&paths_to_backup, &paths, excluded_paths);
 
     let meta_info_dirs = root_fileobj_iter.flat_map(
         /* TODO! we might be swallowing all the errors */
-        |(root, paths)| strip_slice_root_prefixes(root, paths).map(|paths| (root.clone(), paths)),
+        |(root, paths)| -> error::Result<(PathBuf, Vec<FileObj>)> {
+            let file_objs: Vec<FileObj> = file::strip_slice_root_prefixes(root, paths)
+                .map_ok(FileObj::from_path)
+                .flatten_ok()
+                .take_while(Result::is_ok)
+                .collect::<Result<_, _>>()?; // break on first error
+
+            Ok((root.clone(), file_objs))
+        },
     );
 
     meta_info.dirs.extend(meta_info_dirs);
@@ -382,40 +394,10 @@ pub fn do_backup(
     Ok(out_path)
 }
 
-fn strip_slice_root_prefixes(root: &Path, paths: &[PathBuf]) -> std::io::Result<Vec<FileObj>> {
-    paths
-        .iter()
-        .map(|path| stip_root_prefix(root, path))
-        .collect()
-}
-
-fn stip_root_prefix(root: &Path, path: &Path) -> std::io::Result<FileObj> {
-    let relative_path = path
-        .strip_prefix(root)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    FileObj::from_path(relative_path)
-}
-
-fn exclude_files<'a>(
-    paths_to_backup: &'a [PathBuf],
-    paths: &'a [Vec<PathBuf>],
-    excluded_paths: &'a [&'a Path],
-) -> impl Iterator<Item = (&'a PathBuf, &'a Vec<PathBuf>)> + 'a {
-    paths_to_backup
-        .iter()
-        .zip(paths)
-        .filter_map(|(paths_to_backup, p)| {
-            if p.iter().any(|pp| !excluded_paths.contains(&pp.as_path())) {
-                Some((paths_to_backup, p))
-            } else {
-                None
-            }
-        })
-}
-
-pub fn get_diffs(archive_path: &Path) -> std::io::Result<Vec<(PathBuf, FileChangeType)>> {
+pub fn get_diffs(archive_path: &Path) -> error::Result<Vec<FileChange>> {
     /* get meta_info from archive  */
-    let meta_info = MetaInfo::from_path(archive_path)?;
+    let mut archive = zip::ZipArchive::new(BufReader::new(File::open(archive_path)?))?;
+    let meta_info = MetaInfo::from_archive(&mut archive)?;
     let mut changed_dirs = Vec::new();
     for (dir, files) in meta_info.dirs {
         for file in files {
@@ -430,31 +412,36 @@ pub fn get_diffs(archive_path: &Path) -> std::io::Result<Vec<(PathBuf, FileChang
                 };
                 if let Some(file_last_modified) = file.last_modified {
                     if last_modified > file_last_modified {
-                        changed_dirs.push((path, FileChangeType::Changed));
+                        let old_file = File::open(&file.filename)?;
+                        let new_file = archive.by_name(file.filename.to_str().unwrap())?;
+                        let change = diff::diff_files(old_file, new_file);
+                        changed_dirs.push(FileChange::from_path_change(&path, change)?);
                     }
                 } else {
                     panic!("{} was deleted before??", file.filename.display())
                 }
             } else {
-                changed_dirs.push((path, FileChangeType::Deleted));
+                changed_dirs.push(FileChange::from_deleted(path.as_path()));
             }
         }
     }
     Ok(changed_dirs)
 }
 
-pub fn do_diff_backup(reference_backup: &Path, target_dir: &Path) -> std::io::Result<PathBuf> {
+pub fn do_diff_backup(reference_backup: &Path, target_dir: &Path) -> error::Result<PathBuf> {
     if !reference_backup.exists() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!("'{}' does not exist.", reference_backup.display()),
-        ));
+        )
+        .into());
     }
 
     let diffs = get_diffs(reference_backup)?;
 
     let meta_info = MetaInfo::from_diff_path(reference_backup, &diffs)?;
-    let out_path = make_out_path(target_dir, &meta_info, &chrono::Local::now());
+    let mut out_path = make_out_path(target_dir, &meta_info, &chrono::Local::now());
+    out_path.set_extension("diff.zip");
     let mut archive = ZipWriter::new(BufWriter::new(File::create_new(&out_path)?));
     archive.start_file(
         "meta.info",
@@ -470,26 +457,104 @@ pub fn do_diff_backup(reference_backup: &Path, target_dir: &Path) -> std::io::Re
 
 fn zip_write_diffs(
     archive: &mut ZipWriter<impl Write + Seek>,
-    diffs: &[(PathBuf, FileChangeType)],
+    diffs: &[FileChange],
 ) -> std::io::Result<()> {
-    for (path, change) in diffs {
+    for FileChange {
+        r#type,
+        file_obj,
+        change,
+    } in diffs
+    {
         archive.start_file_from_path(
-            path.clone(),
+            file_obj.filename.as_path(),
             SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated)
                 .compression_level(Some(COMPRESSION_LEVEL)),
         )?;
-        archive.write_all(&"TODO".bytes().collect_vec()); // TODO serialize changes
+        archive.write_all(change.as_ref().unwrap())?;
     }
     Ok(())
 }
 
 /* #endregion Global fns */
 
-#[cfg(debug_assertions)]
-pub mod tests {
-    #![allow(unused_imports)]
+#[cfg(test)]
+mod test {
+    use std::{env::temp_dir, sync::OnceLock};
+
     use super::*;
+    use fs::{create_dir, create_dir_all};
+    use rand::prelude::*;
+    use rstest::{fixture, rstest};
+
+    #[fixture]
+    fn random_length() -> usize {
+        thread_rng().gen_range(10..1024)
+    }
+
+    #[fixture]
+    fn generate_text(#[from(random_length)] length: usize) -> String {
+        let mut rng = rand::thread_rng();
+
+        rand::distributions::Alphanumeric
+            .sample_iter(&mut rng)
+            .take(length)
+            .map(char::from)
+            .collect()
+    }
+
+    #[fixture]
+    fn random_temp_dir() -> &'static Path {
+        static ONCE: OnceLock<PathBuf> = OnceLock::new();
+        ONCE.get_or_init(|| {
+            let path = {
+                let temp = temp_dir(); //"%Y_%m_%d_%H_%M_%S"
+                PathBuf::from(format!(
+                    "{}raschel-{}-{}",
+                    temp.display(),
+                    chrono::Local::now().format("%Y-%m-%d"),
+                    uuid::Uuid::new_v4()
+                ))
+            };
+            create_dir_all(&path).unwrap();
+            _setup_test_dir(&path);
+            eprintln!("{}", path.display());
+            path
+        })
+    }
+
+    fn generate_file_with_text(dir: &Path, num_chars: usize) -> std::io::Result<()> {
+        let file = File::create_new(format!("{}/{}", dir.display(), uuid::Uuid::new_v4()))?;
+        let mut bw = BufWriter::new(file);
+        let text = generate_text(num_chars);
+        let buf = text.as_bytes();
+        bw.write_all(buf)
+    }
+
+    fn _setup_test_dir_rec(root: &Path, max_depth: usize, max_files: usize) {
+        if max_depth == 0 {
+            return;
+        }
+
+        let mut rng = rand::thread_rng();
+        // Create some files
+        for _i in 0..rng.gen_range(0..max_files) {
+            generate_file_with_text(root, rng.gen_range(0..=4096)).unwrap();
+        }
+        //create some subdirs
+        if max_depth == 1 {
+            return;
+        }
+        for _i in 0..rng.gen_range(0..10) {
+            let dir_path = PathBuf::from(format!("{}/{}", root.display(), uuid::Uuid::new_v4()));
+            create_dir(&dir_path).unwrap();
+            _setup_test_dir_rec(&dir_path, max_depth - 1, max_files);
+        }
+    }
+
+    fn _setup_test_dir(root: &Path) {
+        _setup_test_dir_rec(root, 3, 25);
+    }
 
     #[test]
     fn test_deserialize_meta_info() {
@@ -499,38 +564,76 @@ pub mod tests {
         dbg!(meta_info);
     }
 
-    #[test]
-    fn test_backup() {
-        do_backup(&[Path::new(".")], Path::new("./"), None).unwrap();
-    }
+    #[rstest]
+    fn test_backup_single_dir(#[from(random_temp_dir)] path: &Path) {
+        let out_dir = temp_dir().join(format!("raschel-test-{}", uuid::Uuid::new_v4()));
+        // run test
+        eprintln!("Testing backup in '{}'", path.display());
+        eprintln!("====================================================");
+        let backup = do_backup(&[path], &out_dir, None).unwrap();
+        eprintln!("====================================================");
 
-    #[test]
-    fn test_get_diff() {
-        let changes = get_diffs(Path::new(
-            "f740482a-0528-4cfa-8451-95c749dc5c4c_2024_06_11_12_41_53.519136700_UTC.zip",
-        ))
-        .unwrap();
-
-        // let changes = changes
-        //     .into_iter()
-        //     .filter(|(_, c)| c == &FileChange::Changed)
-        //     .collect_vec();
-
-        for (file, change) in changes {
-            let verb = match change {
-                FileChangeType::Changed => "changed",
-                FileChangeType::Deleted => "deleted",
-            };
-            eprintln!("{} was {verb}.", file.display());
+        // Check
+        let original_files = collect_files(path).unwrap();
+        let backup_files = MetaInfo::from_path(&backup).unwrap().dirs;
+        let backup_files = backup_files
+            .iter()
+            .flat_map(|(_root, file_objects)| {
+                file_objects.iter().map(|fo| &fo.filename).collect_vec()
+            })
+            .collect_vec();
+        for file in backup_files {
+            assert!(original_files.contains(file));
         }
+        // cleanup
+        std::fs::remove_file(&backup)
+            .unwrap_or_else(|_| panic!("Could not remove backup file '{}'", backup.display()));
     }
 
-    #[test]
-    fn test_diff_backup() {
-        let out_path = do_diff_backup(
-            Path::new("f740482a-0528-4cfa-8451-95c749dc5c4c_2024_06_11_12_41_53.519136700_UTC.zip"),
-            Path::new("./"),
-        )
-        .unwrap();
+    #[rstest]
+    fn test_diff_backup(#[from(random_temp_dir)] path: &Path) {
+        let out_dir = temp_dir().join(format!("raschel-test-{}", uuid::Uuid::new_v4()));
+        let backup = do_backup(&[path], &out_dir, None).unwrap();
+
+        // Change some files
+        let original_files = collect_files(path).unwrap();
+        let mut rng = rand::thread_rng();
+        let changed_files = original_files.choose_multiple(&mut rng, 10).collect_vec();
+        let mut changes = Vec::with_capacity(changed_files.len());
+
+        for file in changed_files {
+            if rng.gen_ratio(1, 10) {
+                std::fs::remove_file(file).expect("Could not delete file");
+                changes.push(FileChange::from_deleted(file));
+            } else {
+                let file_handle = File::options().append(true).open(file).unwrap_or_else(|_| {
+                    panic!("Could not open '{}'", file.display());
+                });
+                let text = generate_text(512);
+                write!(&file_handle, "{text}")
+                    .unwrap_or_else(|_| panic!("Could not write to '{}'", file.display()));
+                changes
+                    .push(FileChange::from_path_change(file, text.bytes().collect_vec()).unwrap());
+            }
+        }
+        // run diff backup
+        let diff_backup = do_diff_backup(&backup, &out_dir).unwrap();
+        //check
+        let diffs = get_diffs(&diff_backup).unwrap();
+
+        for FileChange {
+            r#type,
+            file_obj,
+            change,
+        } in diffs
+        {
+            //TODO! for now just see wether the file and type are correct
+            let f = changes
+                .iter()
+                .find(|change| change.file_obj.filename == file_obj.filename);
+            assert!(f.is_some());
+            let f = f.unwrap();
+            assert_eq!(f.r#type, r#type);
+        }
     }
 }

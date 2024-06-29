@@ -1,6 +1,9 @@
 use std::path::Path;
 
 pub mod backup;
+mod error;
+mod diff;
+mod file;
 
 struct Command {}
 
