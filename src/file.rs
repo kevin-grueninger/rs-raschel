@@ -23,6 +23,7 @@ pub fn to_archive_path(path: &Path) -> PathBuf {
         .unwrap()
         .to_owned()
         .replace(':', "");
+    // .replace('\\', "/");
     PathBuf::from(path)
 }
 

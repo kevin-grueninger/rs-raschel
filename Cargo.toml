@@ -2,11 +2,11 @@
 name = "rs-raschel"
 version = "0.1.0"
 edition = "2021"
+resolver = "2"
 
 [dependencies]
 chrono = { version = "0.4.38", features = ["serde"] }
-clap = "4.5.4"
-diff_match_patch = "0.1.1"
+clap = { version = "4.5.20", features = ["derive"] }
 hex = { version = "0.4.3", features = ["serde"] }
 itertools = "0.13.0"
 log = "0.4.21"
@@ -19,6 +19,8 @@ thiserror = "1.0.61"
 tracing = { version = "0.1.40", features = ["log"] }
 uuid = { version = "1.8.0", features = ["v4", "serde"] }
 zip = "2.1.1"
+similar = "2.6.0"
+
 
 [dev-dependencies]
 rand = "0.8.5"

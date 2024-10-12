@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fmt::Debug,
+    fmt::{Debug, Display},
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Seek, Write},
     os::windows::fs::MetadataExt,
@@ -19,7 +19,10 @@ use zip::{write::SimpleFileOptions, ZipWriter};
 
 use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSlice};
 
-use crate::{diff, error, file};
+use crate::{
+    diff, error,
+    file::{self, to_archive_path},
+};
 
 /* CONSTANTS */
 
@@ -52,8 +55,8 @@ where
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct FileObj {
-    filename: PathBuf,
+pub struct FileObj {
+    pub filename: PathBuf,
     #[serde(default)]
     #[serde(serialize_with = "serialize_hash")]
     #[serde(deserialize_with = "deserialize_hash")]
@@ -77,11 +80,20 @@ pub enum FileChangeType {
     Deleted,
 }
 
+impl Display for FileChangeType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FileChangeType::Changed => write!(f, "Changed"),
+            FileChangeType::Deleted => write!(f, "Deleted"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct FileChange {
-    r#type: FileChangeType,
-    file_obj: FileObj,
-    change: Option<Vec<u8>>,
+    pub r#type: FileChangeType,
+    pub file_obj: FileObj,
+    pub change: Option<Vec<u8>>,
 }
 /* IMPLEMENTATIONS */
 
@@ -325,7 +337,7 @@ fn write_zip_temp_dir(timestamp: DateTime<Local>, paths: &[Vec<PathBuf>]) -> (St
 pub fn do_backup(
     paths_to_backup: &[&Path],
     target_dir: &Path,
-    excluded_paths: Option<&[&Path]>,
+    excluded_paths: &[&Path],
 ) -> std::io::Result<PathBuf> {
     if !target_dir.exists() {
         std::fs::create_dir_all(target_dir)?;
@@ -365,22 +377,37 @@ pub fn do_backup(
     //clean up the temp dir
     fs::remove_dir_all(temp_dir)?;
 
-    let excluded_paths = excluded_paths.unwrap_or(&[]);
     let root_fileobj_iter = file::exclude_files(&paths_to_backup, &paths, excluded_paths);
 
     let meta_info_dirs = root_fileobj_iter.flat_map(
         /* TODO! we might be swallowing all the errors */
         |(root, paths)| -> error::Result<(PathBuf, Vec<FileObj>)> {
-            let file_objs: Vec<FileObj> = file::strip_slice_root_prefixes(root, paths)
-                .map_ok(FileObj::from_path)
-                .flatten_ok()
+            let file_objs: Vec<FileObj> = paths
+                .iter()
+                .map(|path| FileObj::from_path(path))
+                .map(|res| {
+                    res.and_then(|file_obj| {
+                        file::strip_slice_root_prefixes(root, &[file_obj.filename.clone()])
+                            .next()
+                            .unwrap_or_else(|| {
+                                Err(error::BackupError::from(std::io::Error::new(
+                                    std::io::ErrorKind::Other,
+                                    "Failed to strip prefix",
+                                )))
+                            })
+                            .map(|stripped_path| {
+                                let mut file_obj = file_obj;
+                                file_obj.filename = stripped_path.to_path_buf();
+                                file_obj
+                            })
+                    })
+                })
                 .take_while(Result::is_ok)
                 .collect::<Result<_, _>>()?; // break on first error
 
             Ok((root.clone(), file_objs))
         },
     );
-
     meta_info.dirs.extend(meta_info_dirs);
     archive.start_file(
         "meta.info",
@@ -401,6 +428,7 @@ pub fn get_diffs(archive_path: &Path) -> error::Result<Vec<FileChange>> {
     let mut changed_dirs = Vec::new();
     for (dir, files) in meta_info.dirs {
         for file in files {
+            &file.filename;
             let path = dir.join(&file.filename);
             if path.exists() {
                 let last_modified = {
@@ -412,15 +440,29 @@ pub fn get_diffs(archive_path: &Path) -> error::Result<Vec<FileChange>> {
                 };
                 if let Some(file_last_modified) = file.last_modified {
                     if last_modified > file_last_modified {
-                        let old_file = File::open(&file.filename)?;
-                        let new_file = archive.by_name(file.filename.to_str().unwrap())?;
-                        let change = diff::diff_files(old_file, new_file);
+                        let new_file = File::open(&path)?;
+                        let Ok(archive_file) = archive.by_name(
+                            to_archive_path(&path)
+                                .to_str()
+                                .expect("Could not convert path")
+                                .replace('\\', "/")
+                                .as_str(),
+                        ) else {
+                            eprintln!(
+                                "Found file in index, but not in archive: {}",
+                                path.display()
+                            );
+                            continue;
+                        };
+
+                        let change = diff::file_diffs(archive_file, new_file);
                         changed_dirs.push(FileChange::from_path_change(&path, change)?);
                     }
                 } else {
                     panic!("{} was deleted before??", file.filename.display())
                 }
             } else {
+                eprintln!("{} was deleted", path.display());
                 changed_dirs.push(FileChange::from_deleted(path.as_path()));
             }
         }
@@ -474,6 +516,27 @@ fn zip_write_diffs(
         archive.write_all(change.as_ref().unwrap())?;
     }
     Ok(())
+}
+
+/// Lists the backups stored in the specified backup file.
+///
+/// # Arguments
+///
+/// * `backup_file` - The path to the backup file.
+///
+/// # Errors
+///
+/// Returns an error if there is a problem reading the backup file or parsing its contents.
+pub fn list_backups(backup_file: &Path) -> error::Result<Vec<PathBuf>> {
+    let mut archive = zip::ZipArchive::new(File::open(backup_file)?)?;
+    let meta_info = MetaInfo::from_archive(&mut archive)?;
+    let mut files = Vec::new();
+    for (dir, file_objs) in meta_info.dirs {
+        for file_obj in file_objs {
+            files.push(dir.join(file_obj.filename));
+        }
+    }
+    Ok(files)
 }
 
 /* #endregion Global fns */
@@ -570,7 +633,7 @@ mod test {
         // run test
         eprintln!("Testing backup in '{}'", path.display());
         eprintln!("====================================================");
-        let backup = do_backup(&[path], &out_dir, None).unwrap();
+        let backup = do_backup(&[path], &out_dir, &[]).unwrap();
         eprintln!("====================================================");
 
         // Check
@@ -593,7 +656,7 @@ mod test {
     #[rstest]
     fn test_diff_backup(#[from(random_temp_dir)] path: &Path) {
         let out_dir = temp_dir().join(format!("raschel-test-{}", uuid::Uuid::new_v4()));
-        let backup = do_backup(&[path], &out_dir, None).unwrap();
+        let backup = do_backup(&[path], &out_dir, &[]).unwrap();
 
         // Change some files
         let original_files = collect_files(path).unwrap();
