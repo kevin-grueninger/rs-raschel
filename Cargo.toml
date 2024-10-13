@@ -24,6 +24,8 @@ zip = "2.1.1"
 similar = "2.6.0"
 egui = "0.29.1"
 eframe = "0.29.1"
+fuzzy-matcher = "0.3.7"
+filetime = "0.2.25"
 
 [dev-dependencies]
 rand = "0.8.5"

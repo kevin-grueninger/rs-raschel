@@ -3,12 +3,12 @@ use std::{
     fmt::{Debug, Display},
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Seek, Write},
-    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::RwLock,
 };
 
 use chrono::{DateTime, Local, Utc};
+use fuzzy_matcher::FuzzyMatcher;
 use itertools::Itertools;
 use path_absolutize::Absolutize;
 
@@ -68,11 +68,12 @@ pub struct FileObj {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct MetaInfo {
+pub struct MetaInfo {
     id: uuid::Uuid,
     version: String,
     diff_backup: bool,
     dirs: BTreeMap<PathBuf, Vec<FileObj>>,
+    timestamp: chrono::DateTime<Local>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -84,8 +85,8 @@ pub enum FileChangeType {
 impl Display for FileChangeType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FileChangeType::Changed => write!(f, "Changed"),
-            FileChangeType::Deleted => write!(f, "Deleted"),
+            Self::Changed => write!(f, "Changed"),
+            Self::Deleted => write!(f, "Deleted"),
         }
     }
 }
@@ -98,16 +99,51 @@ pub struct FileChange {
 }
 /* IMPLEMENTATIONS */
 
+// MetaInfo getters
 impl MetaInfo {
-    pub fn new(diff_backup: bool, dirs: BTreeMap<PathBuf, Vec<FileObj>>) -> Self {
+    #[must_use]
+    pub const fn id(&self) -> Uuid {
+        self.id
+    }
+
+    #[must_use]
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    #[must_use]
+    pub const fn diff_backup(&self) -> bool {
+        self.diff_backup
+    }
+
+    #[must_use]
+    pub const fn dirs(&self) -> &BTreeMap<PathBuf, Vec<FileObj>> {
+        &self.dirs
+    }
+
+    #[must_use]
+    pub const fn timestamp(&self) -> &DateTime<Local> {
+        &self.timestamp
+    }
+}
+
+impl MetaInfo {
+    #[must_use]
+    pub fn new(
+        diff_backup: bool,
+        dirs: BTreeMap<PathBuf, Vec<FileObj>>,
+        timestamp: chrono::DateTime<Local>,
+    ) -> Self {
         Self {
             id: Uuid::new_v4(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             diff_backup,
             dirs,
+            timestamp,
         }
     }
 
+    #[must_use]
     pub fn from_path(path: &Path) -> crate::error::Result<Self> {
         let mut archive = zip::ZipArchive::new(File::open(path)?)?;
 
@@ -134,7 +170,11 @@ impl MetaInfo {
         let from_str = serde_json::from_str(&meta_info)?;
         Ok(from_str)
     }
-    fn from_diff_path(reference_backup: &Path, diffs: &[FileChange]) -> crate::error::Result<Self> {
+    fn from_diff_path(
+        reference_backup: &Path,
+        diffs: &[FileChange],
+        timestamp: &DateTime<Local>,
+    ) -> crate::error::Result<Self> {
         let mut archive = zip::ZipArchive::new(File::open(reference_backup)?)?;
 
         let mut meta_info = String::new();
@@ -149,6 +189,7 @@ impl MetaInfo {
             version,
             diff_backup: _,
             mut dirs,
+            timestamp,
         } = serde_json::from_str(&meta_info)?;
         dirs.clear();
 
@@ -163,6 +204,7 @@ impl MetaInfo {
             version,
             diff_backup: true,
             dirs,
+            timestamp,
         })
     }
 }
@@ -171,11 +213,7 @@ impl FileObj {
     pub fn from_path(path: &Path) -> crate::error::Result<Self> {
         let timestamp = Utc::now();
         let hash = Some(get_file_hash(path)?);
-        let last_modified = std::fs::metadata(path)
-            .ok()
-            .map(|lm| lm.last_write_time())
-            .and_then(|lm| i64::try_from(lm).ok())
-            .map(DateTime::from_timestamp_nanos);
+        let last_modified = datetime_from_last_modified(path);
         Ok(Self {
             filename: path.to_path_buf(),
             hash,
@@ -255,17 +293,20 @@ fn make_file_obj(path: &Path) -> std::io::Result<FileObj> {
     // let hash = sha2::Sha512_256::try_from("value");
     let timestamp = Utc::now();
     let hash = Some(get_file_hash(path)?);
-    let last_modified = std::fs::metadata(path)
-        .ok()
-        .map(|lm| lm.last_write_time())
-        .and_then(|lm| i64::try_from(lm).ok())
-        .map(|lm| DateTime::from_timestamp_nanos(lm));
+    let last_modified = datetime_from_last_modified(path);
     Ok(FileObj {
         filename: path.to_path_buf(),
         hash,
         timestamp,
         last_modified,
     })
+}
+
+fn datetime_from_last_modified(path: &Path) -> Option<DateTime<Utc>> {
+    std::fs::metadata(path)
+        .ok()
+        .map(|lm| (filetime::FileTime::from_last_modification_time(&lm)).unix_seconds())
+        .and_then(|secs| DateTime::from_timestamp(secs, 0))
 }
 
 fn make_out_path(out_path: &Path, meta_info: &MetaInfo, timestamp: &DateTime<Local>) -> PathBuf {
@@ -349,7 +390,7 @@ pub fn do_backup(
         .collect::<std::io::Result<Vec<PathBuf>>>()?;
 
     let timestamp = Local::now();
-    let mut meta_info = MetaInfo::new(false, BTreeMap::new());
+    let mut meta_info = MetaInfo::new(false, BTreeMap::new(), timestamp);
 
     let out_path = make_out_path(target_dir, &meta_info, &timestamp);
 
@@ -427,16 +468,14 @@ pub fn get_diffs(archive_path: &Path) -> crate::error::Result<Vec<FileChange>> {
     let mut changed_dirs = Vec::new();
     for (dir, files) in meta_info.dirs {
         for file in files {
-            &file.filename;
             let path = dir.join(&file.filename);
             if path.exists() {
-                let last_modified = {
-                    let time: i64 = std::fs::metadata(&path)?
-                        .last_write_time()
-                        .try_into()
-                        .expect("Could not convert u64 to i64.");
-                    DateTime::from_timestamp_nanos(time)
-                };
+                let last_modified = datetime_from_last_modified(&path).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("Could not get last modified time for '{}'", path.display()),
+                    )
+                })?;
                 if let Some(file_last_modified) = file.last_modified {
                     if last_modified > file_last_modified {
                         let new_file = File::open(&path)?;
@@ -480,7 +519,8 @@ pub fn do_diff_backup(reference_backup: &Path, target_dir: &Path) -> crate::erro
 
     let diffs = get_diffs(reference_backup)?;
 
-    let meta_info = MetaInfo::from_diff_path(reference_backup, &diffs)?;
+    let timestamp = chrono::Local::now();
+    let meta_info = MetaInfo::from_diff_path(reference_backup, &diffs, &timestamp)?;
     let mut out_path = make_out_path(target_dir, &meta_info, &chrono::Local::now());
     out_path.set_extension("diff.zip");
     let mut archive = ZipWriter::new(BufWriter::new(File::create_new(&out_path)?));
@@ -536,6 +576,71 @@ pub fn list_backups(backup_file: &Path) -> crate::error::Result<Vec<PathBuf>> {
         }
     }
     Ok(files)
+}
+
+/// Searches for a file object within the metadata information.
+///
+/// This function iterates over the directories and their associated file objects,
+/// looking for a file object that matches the specified filename. If the file object
+/// is found, it is returned. If not, an error of kind `NotFound` is returned with a
+/// message indicating that the file was not found in the backup.
+///
+/// # Arguments
+/// - `backup_file` - The path to the backup file.
+/// - `file` - The path to the file to search for.
+/// - `out_dir` - The path to the directory where the file will be extracted.
+///
+/// # Panics
+///
+/// # Returns
+/// - `Result<&FileObject, std::io::Error>`: A reference to the found file object or an error if the file is not found.
+///
+/// # Errors
+/// - Returns an error of kind `NotFound` if the file is not found in the backup.
+pub fn exctract_file(backup_file: &Path, file: &Path, out_dir: &Path) -> crate::error::Result<()> {
+    let mut archive = zip::ZipArchive::new(File::open(backup_file)?)?;
+    let meta_info = MetaInfo::from_archive(&mut archive)?;
+    let file_obj = meta_info
+        .dirs
+        .iter()
+        .flat_map(|(_root, file_objs)| file_objs.iter())
+        .find(|file_obj| file_obj.filename == file)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("File '{}' not found in backup", file.display()),
+            )
+        })?;
+    let mut archive_file = archive.by_name(to_archive_path(file).to_str().unwrap())?;
+    let out_path = out_dir.join(&file_obj.filename);
+    let mut out_file = File::create_new(&out_path)?;
+    std::io::copy(&mut archive_file, &mut out_file)?;
+    Ok(())
+}
+
+pub fn fuzzy_find(backup_file: &Path, file: &Path) -> crate::error::Result<Vec<String>> {
+    let mut archive = zip::ZipArchive::new(File::open(backup_file)?)?;
+    let meta_info = MetaInfo::from_archive(&mut archive)?;
+    let mut files = Vec::new();
+    let matcher = fuzzy_matcher::skim::SkimMatcherV2::default();
+    for (dir, file_objs) in meta_info.dirs {
+        for file_obj in file_objs {
+            if let Some(score) = matcher.fuzzy_match(
+                &file_obj.filename.display().to_string(),
+                &file.display().to_string(),
+            ) {
+                info!(
+                    "Found file with score {}: {}",
+                    score,
+                    file_obj.filename.display()
+                );
+                files.push((score, dir.join(file_obj.filename).display().to_string()));
+            }
+        }
+    }
+    info!("Found {} files", files.len());
+    files.sort_by(|(a, _), (b, _)| b.cmp(a));
+    Ok(files.into_iter().map(|(_, file)| file).collect())
 }
 
 /* #endregion Global fns */

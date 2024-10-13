@@ -63,6 +63,8 @@ enum SelectedMode {
     List,
     Diff,
     ListDiff,
+    Search,
+    MetaInfo,
     #[default]
     None,
 }
@@ -75,6 +77,8 @@ struct MyApp {
     output: String,
     mode: SelectedMode,
     backup_output: Arc<Mutex<Option<String>>>,
+    fuzzy_search_text: String,
+    fuzzy_output: Arc<Mutex<Option<Vec<String>>>>,
 }
 
 impl MyApp {
@@ -90,13 +94,27 @@ impl eframe::App for MyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("Backup GUI");
+            ui.horizontal(|ui| {
+                if ui.button("Backup").clicked() {
+                    self.mode = SelectedMode::Backup;
+                }
 
-            if ui.button("Backup").clicked() {
-                self.mode = SelectedMode::Backup;
-            }
+                if ui.button("Search").clicked() {
+                    self.mode = SelectedMode::Search;
+                }
+                if ui.button("Meta Info").clicked() {
+                    self.mode = SelectedMode::MetaInfo;
+                }
+            });
             match self.mode {
                 SelectedMode::Backup => {
                     self.show_backup(ui);
+                }
+                SelectedMode::Search => {
+                    self.show_search(ui);
+                }
+                SelectedMode::MetaInfo => {
+                    self.show_meta_info(ui);
                 }
                 SelectedMode::List => {}
                 _ => {}
@@ -149,5 +167,77 @@ impl MyApp {
         } else {
             ui.label("Backup output");
         }
+    }
+
+    fn show_search(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label("Source Path:");
+                ui.text_edit_singleline(&mut self.source);
+                ui.label("File");
+                ui.text_edit_singleline(&mut self.fuzzy_search_text);
+            });
+        });
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if ui.button("Run Search").clicked() {
+                info!("Running search from {} to {}", self.source, self.output);
+                {
+                    {
+                        // Clear the output
+                        let mut fuzzy_output = self.fuzzy_output.lock().unwrap();
+                        *fuzzy_output = None;
+                    }
+                    let fuzzy_output = self.fuzzy_output.clone();
+                    let source = PathBuf::from_str(&self.source.clone()).expect("Infallible");
+                    let find_text = self.fuzzy_search_text.clone();
+                    std::thread::spawn(move || {
+                        let output = backup::fuzzy_find(&source, Path::new(&find_text)).unwrap();
+                        let mut fuzzy_output = fuzzy_output.lock().unwrap();
+                        fuzzy_output.replace(output);
+                    })
+                };
+            }
+            if let Ok(out) = self.fuzzy_output.lock() {
+                if let Some(paths) = out.as_deref() {
+                    // let txt = paths.join("\n");
+                    ui.group(|ui| {
+                        ui.label("Fuzzy output");
+                        for path in paths {
+                            ui.horizontal(|ui| {
+                                copy_button(ui, path);
+                            });
+                        }
+                        // ui.label(&txt);
+                    });
+                }
+            } else {
+                ui.label("Search output");
+            }
+        });
+    }
+
+    fn show_meta_info(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label("Source Path:");
+                ui.text_edit_singleline(&mut self.source);
+            });
+        });
+        if ui.button("Show Meta Info").clicked() {
+            info!("Show Meta info of {}", self.source);
+            if let Ok(meta_info) = backup::MetaInfo::from_path(Path::new(&self.source)) {
+                ui.label("Meta Info");
+            }
+        }
+    }
+}
+
+pub fn copy_button(ui: &mut egui::Ui, text: &str) -> bool {
+    if ui.button(text).clicked() {
+        // copy text to clipboard
+        ui.output_mut(|o| text.clone_into(&mut o.copied_text));
+        true
+    } else {
+        false
     }
 }
