@@ -16,7 +16,9 @@ serde = { version = "1.0.203", features = ["derive"] }
 serde_json = "1.0.117"
 sha2 = "0.10.8"
 thiserror = "1.0.61"
-tracing = { version = "0.1.40", features = ["log"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+tracing-appender = "0.2"
 uuid = { version = "1.8.0", features = ["v4", "serde"] }
 zip = "2.1.1"
 similar = "2.6.0"

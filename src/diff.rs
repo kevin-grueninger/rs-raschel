@@ -1,6 +1,6 @@
 use std::io::Read;
 
-use similar::{algorithms::lcs::diff, udiff::unified_diff};
+use similar::udiff::unified_diff;
 
 pub fn file_diffs<R1, R2>(mut reader1: R1, mut reader2: R2) -> std::vec::Vec<u8>
 where

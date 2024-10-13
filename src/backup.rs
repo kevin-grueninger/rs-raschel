@@ -14,13 +14,14 @@ use path_absolutize::Absolutize;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
+use tracing::{error, info};
 use uuid::Uuid;
 use zip::{write::SimpleFileOptions, ZipWriter};
 
 use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSlice};
 
 use crate::{
-    diff, error,
+    diff,
     file::{self, to_archive_path},
 };
 
@@ -107,7 +108,7 @@ impl MetaInfo {
         }
     }
 
-    pub fn from_path(path: &Path) -> error::Result<Self> {
+    pub fn from_path(path: &Path) -> crate::error::Result<Self> {
         let mut archive = zip::ZipArchive::new(File::open(path)?)?;
 
         let mut meta_info = String::new();
@@ -119,7 +120,7 @@ impl MetaInfo {
         Ok(from_str)
     }
 
-    pub fn from_archive<R>(archive: &mut zip::ZipArchive<R>) -> error::Result<Self>
+    pub fn from_archive<R>(archive: &mut zip::ZipArchive<R>) -> crate::error::Result<Self>
     where
         R: Read + Seek,
     {
@@ -133,7 +134,7 @@ impl MetaInfo {
         let from_str = serde_json::from_str(&meta_info)?;
         Ok(from_str)
     }
-    fn from_diff_path(reference_backup: &Path, diffs: &[FileChange]) -> error::Result<Self> {
+    fn from_diff_path(reference_backup: &Path, diffs: &[FileChange]) -> crate::error::Result<Self> {
         let mut archive = zip::ZipArchive::new(File::open(reference_backup)?)?;
 
         let mut meta_info = String::new();
@@ -167,7 +168,7 @@ impl MetaInfo {
 }
 
 impl FileObj {
-    pub fn from_path(path: &Path) -> error::Result<Self> {
+    pub fn from_path(path: &Path) -> crate::error::Result<Self> {
         let timestamp = Utc::now();
         let hash = Some(get_file_hash(path)?);
         let last_modified = std::fs::metadata(path)
@@ -193,7 +194,7 @@ impl FileChange {
         }
     }
 
-    fn from_path_change(path: &Path, change: Vec<u8>) -> error::Result<Self> {
+    fn from_path_change(path: &Path, change: Vec<u8>) -> crate::error::Result<Self> {
         Ok(Self {
             r#type: FileChangeType::Changed,
             file_obj: make_file_obj(path)?,
@@ -286,7 +287,7 @@ fn write_zip_temp_dir(timestamp: DateTime<Local>, paths: &[Vec<PathBuf>]) -> (St
 
     let n_files = pp.clone().len();
     let counter = std::sync::atomic::AtomicI32::new(0);
-    eprintln!("Writing {n_files} files");
+    info!("Writing {n_files} files");
 
     let td = RwLock::new(temp_dir.clone());
 
@@ -301,7 +302,6 @@ fn write_zip_temp_dir(timestamp: DateTime<Local>, paths: &[Vec<PathBuf>]) -> (St
             let mut buffer = Vec::new();
 
             let op = format!("{}/{}.zip.part", td.read().unwrap(), uuid::Uuid::new_v4());
-            // eprintln!("{}", op);
             let mut archive: ZipWriter<BufWriter<File>> =
                 ZipWriter::new(BufWriter::new(File::create_new(&op).unwrap()));
 
@@ -309,7 +309,6 @@ fn write_zip_temp_dir(timestamp: DateTime<Local>, paths: &[Vec<PathBuf>]) -> (St
             #[allow(clippy::cast_possible_wrap)]
             let len = root.len() as i32;
             for path in root {
-                // eprintln!("{}", path.display());
                 let archive_path = crate::file::to_archive_path(path);
                 archive
                     .start_file_from_path(
@@ -359,7 +358,7 @@ pub fn do_backup(
         .map(|p| collect_files(p))
         .collect::<std::io::Result<Vec<Vec<PathBuf>>>>()
         .inspect_err(|err| {
-            eprintln!("Some files could not be read: {err}");
+            error!("Some files could not be read: {err}");
         })?;
 
     // write and compress files to temp dir
@@ -381,7 +380,7 @@ pub fn do_backup(
 
     let meta_info_dirs = root_fileobj_iter.flat_map(
         /* TODO! we might be swallowing all the errors */
-        |(root, paths)| -> error::Result<(PathBuf, Vec<FileObj>)> {
+        |(root, paths)| -> crate::error::Result<(PathBuf, Vec<FileObj>)> {
             let file_objs: Vec<FileObj> = paths
                 .iter()
                 .map(|path| FileObj::from_path(path))
@@ -390,7 +389,7 @@ pub fn do_backup(
                         file::strip_slice_root_prefixes(root, &[file_obj.filename.clone()])
                             .next()
                             .unwrap_or_else(|| {
-                                Err(error::BackupError::from(std::io::Error::new(
+                                Err(crate::error::BackupError::from(std::io::Error::new(
                                     std::io::ErrorKind::Other,
                                     "Failed to strip prefix",
                                 )))
@@ -417,11 +416,11 @@ pub fn do_backup(
     )?;
     archive.write_all(&serde_json::to_vec_pretty(&meta_info)?)?;
     let t1 = std::time::Instant::now();
-    eprintln!("\ntook: {} ms", (t1 - t0).as_millis());
+    info!("\ntook: {} ms", (t1 - t0).as_millis());
     Ok(out_path)
 }
 
-pub fn get_diffs(archive_path: &Path) -> error::Result<Vec<FileChange>> {
+pub fn get_diffs(archive_path: &Path) -> crate::error::Result<Vec<FileChange>> {
     /* get meta_info from archive  */
     let mut archive = zip::ZipArchive::new(BufReader::new(File::open(archive_path)?))?;
     let meta_info = MetaInfo::from_archive(&mut archive)?;
@@ -448,7 +447,7 @@ pub fn get_diffs(archive_path: &Path) -> error::Result<Vec<FileChange>> {
                                 .replace('\\', "/")
                                 .as_str(),
                         ) else {
-                            eprintln!(
+                            error!(
                                 "Found file in index, but not in archive: {}",
                                 path.display()
                             );
@@ -462,7 +461,7 @@ pub fn get_diffs(archive_path: &Path) -> error::Result<Vec<FileChange>> {
                     panic!("{} was deleted before??", file.filename.display())
                 }
             } else {
-                eprintln!("{} was deleted", path.display());
+                info!("{} was deleted", path.display());
                 changed_dirs.push(FileChange::from_deleted(path.as_path()));
             }
         }
@@ -470,7 +469,7 @@ pub fn get_diffs(archive_path: &Path) -> error::Result<Vec<FileChange>> {
     Ok(changed_dirs)
 }
 
-pub fn do_diff_backup(reference_backup: &Path, target_dir: &Path) -> error::Result<PathBuf> {
+pub fn do_diff_backup(reference_backup: &Path, target_dir: &Path) -> crate::error::Result<PathBuf> {
     if !reference_backup.exists() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -527,7 +526,7 @@ fn zip_write_diffs(
 /// # Errors
 ///
 /// Returns an error if there is a problem reading the backup file or parsing its contents.
-pub fn list_backups(backup_file: &Path) -> error::Result<Vec<PathBuf>> {
+pub fn list_backups(backup_file: &Path) -> crate::error::Result<Vec<PathBuf>> {
     let mut archive = zip::ZipArchive::new(File::open(backup_file)?)?;
     let meta_info = MetaInfo::from_archive(&mut archive)?;
     let mut files = Vec::new();
@@ -581,7 +580,7 @@ mod test {
             };
             create_dir_all(&path).unwrap();
             _setup_test_dir(&path);
-            eprintln!("{}", path.display());
+            info!("{}", path.display());
             path
         })
     }
