@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use path_absolutize::Absolutize;
 
-pub fn stip_root_prefix<'a>(root: &'a Path, path: &'a Path) -> crate::error::Result<&'a Path> {
+pub fn strip_root_prefix<'a>(root: &'a Path, path: &'a Path) -> crate::error::Result<&'a Path> {
     Ok(path
         .strip_prefix(root)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?)
@@ -12,7 +12,7 @@ pub fn strip_slice_root_prefixes<'a>(
     root: &'a Path,
     paths: &'a [PathBuf],
 ) -> impl Iterator<Item = crate::error::Result<&'a Path>> {
-    paths.iter().map(|path| stip_root_prefix(root, path))
+    paths.iter().map(|path| strip_root_prefix(root, path))
 }
 
 pub fn to_archive_path(path: &Path) -> PathBuf {

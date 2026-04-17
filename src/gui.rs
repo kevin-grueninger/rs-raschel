@@ -1,3 +1,4 @@
+use backup::BackupOptions;
 use eframe::egui;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -5,6 +6,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use tracing::info;
 use tracing_appender::non_blocking::WorkerGuard;
+use tracing_subscriber::fmt::format;
 use tracing_subscriber::{fmt, layer::SubscriberExt, Registry};
 
 pub mod backup;
@@ -50,8 +52,12 @@ fn setup_tracing(log_output: Arc<Mutex<Vec<u8>>>) -> WorkerGuard {
         .buffered_lines_limit(100_000)
         .finish(writer);
 
-    let subscriber = Registry::default().with(fmt::Layer::default().with_writer(non_blocking));
-
+    let subscriber = Registry::default().with(
+        fmt::Layer::default()
+            .with_ansi(true)
+            .with_level(false)
+            .with_writer(non_blocking),
+    );
     tracing::subscriber::set_global_default(subscriber).expect("Unable to set global subscriber");
 
     guard
@@ -65,6 +71,7 @@ enum SelectedMode {
     ListDiff,
     Search,
     MetaInfo,
+
     #[default]
     None,
 }
@@ -79,6 +86,71 @@ struct MyApp {
     backup_output: Arc<Mutex<Option<String>>>,
     fuzzy_search_text: String,
     fuzzy_output: Arc<Mutex<Option<Vec<String>>>>,
+    list_files_output: Arc<Mutex<Option<Vec<String>>>>,
+}
+
+impl eframe::App for MyApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading("Backup GUI");
+            ui.horizontal(|ui| {
+                ui.set_width(ui.available_width());
+
+                if ui.button("Backup").clicked() {
+                    self.mode = SelectedMode::Backup;
+                }
+                if ui.button("Search").clicked() {
+                    self.mode = SelectedMode::Search;
+                }
+                if ui.button("Meta Info").clicked() {
+                    self.mode = SelectedMode::MetaInfo;
+                }
+                if ui.button("List").clicked() {
+                    self.mode = SelectedMode::List;
+                }
+                if ui.button("Diff").clicked() {
+                    self.mode = SelectedMode::Diff;
+                }
+            });
+
+            // group with max height
+            ui.group(|ui| {
+                ui.set_max_height(400.);
+                ui.set_width(ui.available_width());
+
+                match self.mode {
+                    SelectedMode::Backup => {
+                        self.show_backup(ui);
+                    }
+                    SelectedMode::Search => {
+                        self.show_search(ui);
+                    }
+                    SelectedMode::MetaInfo => {
+                        self.show_meta_info(ui);
+                    }
+                    SelectedMode::List => {
+                        self.show_list(ui);
+                    }
+                    SelectedMode::Diff => {
+                        self.show_diff_backup(ui);
+                    }
+                    _ => {}
+                }
+            });
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+
+                // Display captured logs
+                let log_output = self.log_output.lock().unwrap();
+                let log_output_str = String::from_utf8(log_output.to_vec()).unwrap();
+                ui.group(|ui| {
+                    ui.set_max_height(400.);
+                    ui.label("Log Console");
+                    ui.label(log_output_str);
+                });
+            });
+        });
+    }
 }
 
 impl MyApp {
@@ -88,50 +160,37 @@ impl MyApp {
             ..Default::default()
         }
     }
-}
 
-impl eframe::App for MyApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Backup GUI");
+    fn show_list(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
             ui.horizontal(|ui| {
-                if ui.button("Backup").clicked() {
-                    self.mode = SelectedMode::Backup;
-                }
-
-                if ui.button("Search").clicked() {
-                    self.mode = SelectedMode::Search;
-                }
-                if ui.button("Meta Info").clicked() {
-                    self.mode = SelectedMode::MetaInfo;
-                }
+                ui.label("Source Path:");
+                ui.text_edit_singleline(&mut self.source);
             });
-            match self.mode {
-                SelectedMode::Backup => {
-                    self.show_backup(ui);
-                }
-                SelectedMode::Search => {
-                    self.show_search(ui);
-                }
-                SelectedMode::MetaInfo => {
-                    self.show_meta_info(ui);
-                }
-                SelectedMode::List => {}
-                _ => {}
+        });
+        if ui.button("List Files").clicked() {
+            info!("Listing files in {}", self.source);
+            if let Ok(files) = backup::list_backups(Path::new(&self.source)) {
+                let mut list_files_output = self.list_files_output.lock().unwrap();
+                *list_files_output = Some(files.iter().map(|f| f.display().to_string()).collect());
             }
-
-            // Display captured logs
-            let log_output = self.log_output.lock().unwrap();
-            let log_output_str = String::from_utf8(log_output.to_vec()).unwrap();
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
             ui.group(|ui| {
-                ui.label("Log Console");
-                ui.label(log_output_str);
+                let list_files_output = self.list_files_output.lock().unwrap();
+                if let Some(files) = list_files_output.as_ref() {
+                    ui.label(format!("Files - {}", files.len()));
+                    for file in files {
+                        ui.horizontal(|ui| {
+                            let text = file;
+                            copy_button(ui, text);
+                        });
+                    }
+                }
             });
         });
     }
-}
 
-impl MyApp {
     fn show_backup(&mut self, ui: &mut egui::Ui) {
         ui.group(|ui| {
             ui.horizontal(|ui| {
@@ -153,10 +212,15 @@ impl MyApp {
                 let source = PathBuf::from_str(&self.source.clone()).expect("Infallible");
                 let destination = PathBuf::from_str(&self.destination.clone()).expect("Infallible");
                 std::thread::spawn(move || {
-                    let output = backup::do_backup(&[&source], Path::new(&destination), &[])
-                        .unwrap()
-                        .display()
-                        .to_string();
+                    let output = backup::do_backup(
+                        &[&source],
+                        Path::new(&destination),
+                        &[],
+                        &BackupOptions::default(),
+                    )
+                    .unwrap()
+                    .display()
+                    .to_string();
                     let mut backup_output = backup_output.lock().unwrap();
                     *backup_output = Some(output);
                 })
@@ -228,6 +292,42 @@ impl MyApp {
             if let Ok(meta_info) = backup::MetaInfo::from_path(Path::new(&self.source)) {
                 ui.label("Meta Info");
             }
+        }
+    }
+
+    fn show_diff_backup(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label("Source Path:");
+                ui.text_edit_singleline(&mut self.source);
+            });
+            ui.horizontal(|ui| {
+                ui.label("Destination Path:");
+                ui.text_edit_singleline(&mut self.destination);
+            });
+        });
+
+        if ui.button("Diff Backup").clicked() {
+            info!("Diff backup from {}", self.source);
+            {
+                let source = self.source.clone();
+                let destination = self.destination.clone();
+                let backup_output = self.backup_output.clone();
+                std::thread::spawn(move || {
+                    if let Ok(files) = backup::do_diff_backup(
+                        Path::new(&source),
+                        Path::new(&destination),
+                        &BackupOptions::default(),
+                    ) {
+                        *backup_output.lock().unwrap() = Some(files.display().to_string());
+                    }
+                })
+            };
+        }
+        if let Some(output) = self.backup_output.lock().unwrap().as_ref() {
+            ui.label(output);
+        } else {
+            ui.label("Diff output");
         }
     }
 }

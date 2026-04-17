@@ -1,6 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use backup::FileChange;
+use backup::{FileChange, FileChangeData};
 use clap::{Args, Parser, Subcommand};
 
 pub mod backup;
@@ -29,6 +29,27 @@ enum Commands {
     #[command(about)]
     ListDiff { source: String },
 }
+
+#[derive(Debug, Args, Clone)]
+struct BackupArgOptions {
+    #[clap(long, default_value_t = 9)]
+    compression_level: i64,
+    #[clap(long)]
+    from: Option<String>,
+    #[clap(long)]
+    to: Option<String>,
+    #[clap(subcommand)]
+    variant: BackupArgVariant,
+}
+
+#[derive(Debug, Subcommand, Clone)]
+enum BackupArgVariant {
+    #[clap(about = "Full backup")]
+    Full,
+    #[clap(about = "Diff backup")]
+    Diff,
+}
+
 #[derive(Debug, Args)]
 struct BackupArgs {
     #[clap(short, long)]
@@ -37,6 +58,8 @@ struct BackupArgs {
     destination: String,
     #[clap(short, long)]
     exclude_paths: Option<Vec<String>>,
+    #[clap(flatten)]
+    options: BackupArgOptions,
 }
 
 #[derive(Debug, Args)]
@@ -47,6 +70,28 @@ struct DiffArgs {
     destination: String,
 }
 
+mod convert {
+    use std::path::PathBuf;
+
+    use crate::{backup, BackupArgVariant};
+
+    pub const fn variant(var: &BackupArgVariant) -> backup::BackupVariant {
+        match var {
+            BackupArgVariant::Full => backup::BackupVariant::Full,
+            BackupArgVariant::Diff => backup::BackupVariant::Diff,
+        }
+    }
+
+    pub fn options(options: crate::BackupArgOptions) -> backup::BackupOptions {
+        backup::BackupOptions::new(
+            options.compression_level,
+            options.from.map(PathBuf::from),
+            options.to.map(PathBuf::from),
+            variant(&options.variant),
+        )
+    }
+}
+
 fn main() {
     let app = App::parse();
     match app.commands {
@@ -54,6 +99,7 @@ fn main() {
             source,
             destination,
             exclude_paths,
+            options,
         }) => {
             let source: Vec<_> = source.iter().map(Path::new).collect();
             let destination = Path::new(&destination);
@@ -61,7 +107,26 @@ fn main() {
                 .as_ref()
                 .map(|paths| paths.iter().map(Path::new).collect::<Vec<_>>())
                 .unwrap_or_default();
-            backup::do_backup(&source, destination, &exclude_paths).unwrap();
+
+            match options.variant {
+                BackupArgVariant::Full => {
+                    backup::do_backup(
+                        &source,
+                        destination,
+                        &exclude_paths,
+                        &convert::options(options),
+                    )
+                    .unwrap();
+                }
+                BackupArgVariant::Diff => {
+                    let options = convert::options(options);
+                    let from = options
+                        .from()
+                        .expect("From path is required for diff backup");
+                    let to = options.to().expect("To path is required for diff backup");
+                    backup::do_diff_backup(from, to, &options).unwrap();
+                }
+            }
         }
         Commands::List { source } => {
             let backups = backup::list_backups(Path::new(&source)).unwrap();
@@ -76,7 +141,9 @@ fn main() {
         }) => {
             let source = Path::new(&source);
             let destination = Path::new(&destination);
-            let diff = backup::do_diff_backup(source, destination).unwrap();
+            let diff =
+                backup::do_diff_backup(source, destination, &backup::BackupOptions::default())
+                    .unwrap();
             println!("{}", diff.display());
         }
         Commands::ListDiff { source } => {
@@ -90,9 +157,58 @@ fn main() {
             } in diffs
             {
                 println!("{type}: {}", file_obj.filename.display());
-                println!("{}", String::from_utf8_lossy(&change.unwrap_or_default()));
+                if let Some(change) = change {
+                    match change {
+                        FileChangeData::Binary => println!("Binary file"),
+                        FileChangeData::Text(text) => println!("{text}"),
+                    }
+                } else {
+                    println!("No change");
+                }
             }
         }
     }
     //     backup::do_backup(&[Path::new("./")], Path::new("./"), &[]).unwrap();
+    let storage_path = PathBuf::from("backup_storage.json");
+    backup::BACKUP_STORAGE
+        .get()
+        .expect("Failed to get backup storage")
+        .lock()
+        .unwrap()
+        .save_to_file(&storage_path)
+        .expect("Failed to save backup storage to file");
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{backup, convert, BackupArgOptions, BackupArgVariant};
+
+    #[test]
+    fn test_convert_variant_to_diff() {
+        let variant = convert::variant(&BackupArgVariant::Diff);
+        assert!(matches!(variant, backup::BackupVariant::Diff));
+    }
+
+    #[test]
+    fn test_convert_options_keeps_values() {
+        let options = BackupArgOptions {
+            compression_level: 5,
+            from: Some("from.zip".to_string()),
+            to: Some("to-dir".to_string()),
+            variant: BackupArgVariant::Full,
+        };
+
+        let converted = convert::options(options);
+
+        assert_eq!(converted.compression_level(), 5);
+        assert_eq!(
+            converted.from().map(|p| p.to_string_lossy().to_string()),
+            Some("from.zip".to_string())
+        );
+        assert_eq!(
+            converted.to().map(|p| p.to_string_lossy().to_string()),
+            Some("to-dir".to_string())
+        );
+        assert!(matches!(converted.variant(), backup::BackupVariant::Full));
+    }
 }
