@@ -6,7 +6,6 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use tracing::info;
 use tracing_appender::non_blocking::WorkerGuard;
-use tracing_subscriber::fmt::format;
 use tracing_subscriber::{fmt, layer::SubscriberExt, Registry};
 
 pub mod backup;
@@ -289,7 +288,7 @@ impl MyApp {
         });
         if ui.button("Show Meta Info").clicked() {
             info!("Show Meta info of {}", self.source);
-            if let Ok(meta_info) = backup::MetaInfo::from_path(Path::new(&self.source)) {
+            if let Ok(_meta_info) = backup::MetaInfo::from_path(Path::new(&self.source)) {
                 ui.label("Meta Info");
             }
         }

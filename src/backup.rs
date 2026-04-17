@@ -323,7 +323,7 @@ impl MetaInfo {
     fn from_diff_path(
         reference_backup: &Path,
         diffs: &[FileChange],
-        timestamp: &DateTime<Local>,
+        _timestamp: &DateTime<Local>,
         options: &BackupOptions,
     ) -> crate::error::Result<Self> {
         let mut archive = zip::ZipArchive::new(File::open(reference_backup)?)?;
@@ -375,7 +375,7 @@ impl FileObj {
 }
 
 impl FileChange {
-    fn new(r#type: FileChangeType, file_obj: FileObj, change: FileChangeData) -> Self {
+    const fn new(r#type: FileChangeType, file_obj: FileObj, change: FileChangeData) -> Self {
         Self {
             r#type,
             file_obj,
@@ -588,8 +588,7 @@ pub fn do_backup(
                         file::strip_slice_root_prefixes(root, &[file_obj.filename.clone()])
                             .next()
                             .unwrap_or_else(|| {
-                                Err(crate::error::BackupError::from(std::io::Error::new(
-                                    std::io::ErrorKind::Other,
+                                Err(crate::error::BackupError::from(std::io::Error::other(
                                     "Failed to strip prefix",
                                 )))
                             })
@@ -658,7 +657,7 @@ fn get_added_files(meta_info: &MetaInfo) -> crate::error::Result<BTreeMap<PathBu
 pub fn get_diffs(archive_path: &Path) -> crate::error::Result<Vec<FileChange>> {
     /* get meta_info from archive  */
     let mut archive = zip::ZipArchive::new(BufReader::new(File::open(archive_path)?))?;
-    let mut meta_info = MetaInfo::from_archive(&mut archive)?;
+    let meta_info = MetaInfo::from_archive(&mut archive)?;
     let mut changed_dirs = Vec::new();
 
     // let added_files: BTreeMap<PathBuf, Vec<FileObj>> = get_added_files(&meta_info)?
@@ -734,7 +733,7 @@ fn get_file_type(path: &PathBuf) -> crate::error::Result<FileType> {
     let mut reader = BufReader::new(file);
     let mut buffer = Vec::new();
     let _ = std::io::copy(&mut reader, &mut buffer);
-    let is_binary = buffer.iter().any(|&b| b == 0);
+    let is_binary = buffer.contains(&0);
     if is_binary {
         return Ok(FileType::Binary);
     }

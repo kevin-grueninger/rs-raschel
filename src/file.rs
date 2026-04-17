@@ -15,6 +15,7 @@ pub fn strip_slice_root_prefixes<'a>(
     paths.iter().map(|path| strip_root_prefix(root, path))
 }
 
+#[must_use] 
 pub fn to_archive_path(path: &Path) -> PathBuf {
     let path = path
         .absolutize()
@@ -27,6 +28,7 @@ pub fn to_archive_path(path: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
+#[must_use] 
 pub fn from_archive_path(path: &Path) -> PathBuf {
     let path = path
         .to_str()
